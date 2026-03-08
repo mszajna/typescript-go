@@ -879,6 +879,7 @@ type Checker struct {
 	withinUnreachableCode                       bool
 	reportedUnreachableNodes                    collections.Set[*ast.Node]
 	nonExistentProperties                       collections.Set[NonExistentPropertyKey]
+	inferringParameterSymbols                   collections.Set[*ast.Symbol]
 
 	mu sync.Mutex
 }
@@ -16140,6 +16141,13 @@ func (c *Checker) getTypeForVariableLikeDeclaration(declaration *ast.Node, inclu
 		if t != nil {
 			return c.addOptionalityEx(t, false /*isProperty*/, isOptional)
 		}
+		// Try to infer the parameter type from how it is used inside the function body.
+		body := fn.Body()
+		if body != nil {
+			if t := c.inferParameterTypeFromBodyUsage(declaration, body); t != nil {
+				return c.addOptionalityEx(t, false /*isProperty*/, isOptional)
+			}
+		}
 	}
 	// Use the type of the initializer expression if one is present and the declaration is
 	// not a parameter of a contextually typed function
@@ -28437,6 +28445,56 @@ func (c *Checker) getContextuallyTypedParameterType(parameter *ast.Node) *Type {
 
 func (c *Checker) isContextSensitiveFunctionOrObjectLiteralMethod(fn *ast.Node) bool {
 	return (ast.IsFunctionExpressionOrArrowFunction(fn) || ast.IsObjectLiteralMethod(fn)) && c.isContextSensitiveFunctionLikeDeclaration(fn)
+}
+
+// inferParameterTypeFromBodyUsage infers the type of an unannotated parameter by scanning
+// the function body for places where the parameter is passed directly (as an identifier) as
+// an argument to a call expression whose callee has a single, non-generic call signature.
+// All inferred candidate types are unioned together. Returns nil if no inference is possible.
+func (c *Checker) inferParameterTypeFromBodyUsage(parameter *ast.Node, body *ast.Node) *Type {
+	paramSymbol := parameter.Symbol()
+	if paramSymbol == nil {
+		return nil
+	}
+	// Recursion guard: break cycles caused by mutually recursive unannotated functions.
+	if c.inferringParameterSymbols.Has(paramSymbol) {
+		return nil
+	}
+	c.inferringParameterSymbols.Add(paramSymbol)
+	defer c.inferringParameterSymbols.Delete(paramSymbol)
+
+	var candidates []*Type
+
+	var walk func(node *ast.Node) bool
+	walk = func(node *ast.Node) bool {
+		if ast.IsCallExpression(node) {
+			for i, arg := range node.Arguments() {
+				if !ast.IsIdentifier(arg) {
+					continue
+				}
+				if c.getSymbolAtLocation(arg, true /*ignoreErrors*/) != paramSymbol {
+					continue
+				}
+				// The parameter is used as argument at position i. Resolve the
+				// callee's type independently of argument types.
+				calleeType := c.getTypeOfExpression(node.Expression())
+				sigs := c.getSignaturesOfType(calleeType, SignatureKindCall)
+				// Only infer from unambiguous (single), non-generic signatures.
+				if len(sigs) == 1 && len(sigs[0].typeParameters) == 0 {
+					if t := c.tryGetTypeAtPosition(sigs[0], i); t != nil {
+						candidates = append(candidates, t)
+					}
+				}
+			}
+		}
+		return node.ForEachChild(walk)
+	}
+	body.ForEachChild(walk)
+
+	if len(candidates) == 0 {
+		return nil
+	}
+	return c.getUnionType(candidates)
 }
 
 func (c *Checker) getSpreadArgumentType(args []*ast.Node, index int, argCount int, restType *Type, context *InferenceContext, checkMode CheckMode) *Type {
